@@ -1,6 +1,6 @@
 /*
  * Adapted from keiyoushi/extensions-source at
- * 9f2565708438fbbcbe86d5c0f120571b0de0bbc7.
+ * df27a074c3eedbfb094ea5c332980640f6e02222.
  * Licensed under the Apache License, Version 2.0.
  */
 package eu.kanade.tachiyomi.extension.all.komga.dto

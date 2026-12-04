@@ -340,8 +340,8 @@ object BuiltInKomgaLifecycle {
                     it[apkUrl] = null
                     it[jarUrl] = null
                     it[extensionLib] = "1.4"
-                    it[versionName] = "1.4.68"
-                    it[versionCode] = 68
+                    it[versionName] = "1.4.76"
+                    it[versionCode] = 76
                     it[lang] = "all"
                     it[contentWarning] = 0
                     it[isInstalled] = true
@@ -359,8 +359,8 @@ object BuiltInKomgaLifecycle {
                 it[apkUrl] = null
                 it[jarUrl] = null
                 it[extensionLib] = "1.4"
-                it[versionName] = "1.4.68"
-                it[versionCode] = 68
+                it[versionName] = "1.4.76"
+                it[versionCode] = 76
                 it[lang] = "all"
                 it[contentWarning] = 0
                 it[isInstalled] = true

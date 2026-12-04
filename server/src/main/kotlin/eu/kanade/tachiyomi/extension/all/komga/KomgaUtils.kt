@@ -1,31 +1,25 @@
 /*
  * Adapted from keiyoushi/extensions-source at
- * 9f2565708438fbbcbe86d5c0f120571b0de0bbc7.
+ * df27a074c3eedbfb094ea5c332980640f6e02222.
  * Licensed under the Apache License, Version 2.0.
  */
 package eu.kanade.tachiyomi.extension.all.komga
 
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
-import java.text.ParseException
-import java.text.SimpleDateFormat
-import java.util.Locale
-import java.util.TimeZone
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeParseException
 
-val formatterDate = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-    .apply { timeZone = TimeZone.getTimeZone("UTC") }
-val formatterDateTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
-    .apply { timeZone = TimeZone.getTimeZone("UTC") }
-
+/** A release date has no time; every other Komga date is an instant. */
 fun parseDate(date: String): Long = try {
-    formatterDate.parse(date)!!.time
-} catch (_: ParseException) {
-    0L
-}
-
-fun parseDateTime(date: String) = try {
-    formatterDateTime.parse(date)!!.time
-} catch (_: ParseException) {
+    if ('T' in date) {
+        Instant.parse(date).toEpochMilli()
+    } else {
+        LocalDate.parse(date).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    }
+} catch (_: DateTimeParseException) {
     0L
 }
 
