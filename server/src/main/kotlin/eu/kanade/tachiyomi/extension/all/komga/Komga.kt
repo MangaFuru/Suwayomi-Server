@@ -1,6 +1,6 @@
 /*
  * Adapted from keiyoushi/extensions-source at
- * 9f2565708438fbbcbe86d5c0f120571b0de0bbc7.
+ * df27a074c3eedbfb094ea5c332980640f6e02222.
  *
  * Copyright 2015 Javier Tomás and contributors
  * Licensed under the Apache License, Version 2.0.
@@ -15,12 +15,18 @@ import eu.kanade.tachiyomi.AppInfo
 import eu.kanade.tachiyomi.extension.all.komga.dto.AuthorDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.BookDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.CollectionDto
+import eu.kanade.tachiyomi.extension.all.komga.dto.ConditionDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.LibraryDto
+import eu.kanade.tachiyomi.extension.all.komga.dto.OperatorDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.PageDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.PageWrapperDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.ReadListDto
+import eu.kanade.tachiyomi.extension.all.komga.dto.SearchDto
 import eu.kanade.tachiyomi.extension.all.komga.dto.SeriesDto
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.asObservableSuccess
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.UnmeteredSource
@@ -33,17 +39,24 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Credentials
 import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.apache.commons.text.StringSubstitutor
+import rx.Observable
 import uy.kohesive.injekt.injectLazy
 import java.util.Locale
 
@@ -108,75 +121,95 @@ class Komga(
             .dns(Dns.SYSTEM) // don't use DNS over HTTPS as it breaks IP addressing
             .build()
 
-    override fun popularMangaRequest(page: Int): Request = searchMangaRequest(
-        page,
-        "",
-        FilterList(
-            SeriesSort(Filter.Sort.Selection(1, true)),
-        ),
-    )
+    override suspend fun getPopularManga(page: Int): MangasPage = requiringListApi { super.getPopularManga(page) }
+
+    override suspend fun getLatestUpdates(page: Int): MangasPage = requiringListApi { super.getLatestUpdates(page) }
+
+    override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage = requiringListApi { super.getSearchManga(page, query, filters) }
+
+    private suspend fun requiringListApi(load: suspend () -> MangasPage): MangasPage = try {
+        load()
+    } catch (e: HttpException) {
+        // Servers before the list API answer 405
+        if (e.code == 405) throw Exception("Update Komga to 1.19 or newer") else throw e
+    }
+
+    override fun popularMangaRequest(page: Int): Request = searchMangaRequest(page, "", FilterList(SeriesSort(Filter.Sort.Selection(1, true))))
 
     override fun popularMangaParse(response: Response): MangasPage = processSeriesPage(response, baseUrl)
 
-    override fun latestUpdatesRequest(page: Int): Request = searchMangaRequest(
-        page,
-        "",
-        FilterList(
-            SeriesSort(Filter.Sort.Selection(3, false)),
-        ),
-    )
+    override fun latestUpdatesRequest(page: Int): Request = searchMangaRequest(page, "", FilterList(SeriesSort(Filter.Sort.Selection(3, false))))
 
     override fun latestUpdatesParse(response: Response): MangasPage = processSeriesPage(response, baseUrl)
 
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        val collectionId = (filters.find { it is CollectionSelect } as? CollectionSelect)?.let {
-            it.collections[it.state].id
+        val collection = filters.firstOfType<CollectionSelect>()?.let { it.collections[it.state] }?.takeIf { it.id != null }
+        val type = when (filters.firstOfType<TypeSelect>()?.state?.takeIf { collection == null }) {
+            1 -> TYPE_READLISTS
+            2 -> TYPE_BOOKS
+            else -> TYPE_SERIES
         }
-
-        val type = when {
-            collectionId != null -> "collections/$collectionId/series"
-            filters.find { it is TypeSelect }?.state == 1 -> "readlists"
-            filters.find { it is TypeSelect }?.state == 2 -> "books"
-            else -> "series"
-        }
+        val libraryFilter = filters.firstOfType<LibraryFilter>()
 
         val url = "$baseUrl/api/v1".toHttpUrl().newBuilder()
-            .addPathSegments(type)
-            .addQueryParameter("search", query)
+            .addPathSegments(
+                when (type) {
+                    TYPE_READLISTS -> "readlists"
+                    TYPE_BOOKS -> "books/list"
+                    else -> "series/list"
+                },
+            )
             .addQueryParameter("page", (page - 1).toString())
-            .addQueryParameter("deleted", "false")
 
-        val filterList = filters.ifEmpty { getFilterList() }
-        val defaultLibraries = defaultLibraries
-
-        if (filterList.filterIsInstance<LibraryFilter>().isEmpty() && defaultLibraries.isNotEmpty()) {
-            url.addQueryParameter("library_id", defaultLibraries.joinToString(","))
-        }
-
-        filterList.forEach { filter ->
-            when (filter) {
-                is UriFilter -> filter.addToUri(url)
-
-                is Filter.Sort -> {
-                    val state = filter.state ?: return@forEach
-
-                    val sortCriteria = when (state.index) {
-                        0 -> "relevance"
-                        1 -> if (type == "series") "metadata.titleSort" else "name"
-                        2 -> "createdDate"
-                        3 -> "lastModifiedDate"
-                        4 -> "random"
-                        else -> return@forEach
-                    } + "," + if (state.ascending) "asc" else "desc"
-
-                    url.addQueryParameter("sort", sortCriteria)
+        val searchTerm = query.trim().replace(LUCENE_RESERVED, """\\$0""").replace(LUCENE_OPERATOR) { it.value.lowercase() }
+        val sort = filters.firstOfType<SeriesSort>()?.state
+        val sortCriteria = when {
+            // Komga shows a collection in its own order whatever the sort
+            collection != null -> if (collection.ordered) "collection.number,asc" else "metadata.titleSort,asc"
+            sort == null -> null
+            else -> {
+                val field = when {
+                    // Komga only ranks by relevance when there is a search term
+                    sort.index == 0 && searchTerm.isNotEmpty() -> "relevance"
+                    sort.index <= 1 -> when (type) {
+                        TYPE_SERIES -> "metadata.titleSort"
+                        TYPE_BOOKS -> "metadata.title"
+                        else -> "name"
+                    }
+                    sort.index == 2 -> "createdDate"
+                    sort.index == 3 -> "lastModifiedDate"
+                    // Komga only sorts series randomly
+                    type == TYPE_SERIES -> "random"
+                    else -> null
                 }
-
-                else -> {}
+                field?.let { "$it,${if (sort.ascending) "asc" else "desc"}" }
             }
         }
+        sortCriteria?.let { url.addQueryParameter("sort", it) }
 
-        return GET(url.build(), headers)
+        if (type == TYPE_READLISTS) {
+            val libraryIds = libraryFilter?.selectedIds ?: defaultLibraries
+            url.addQueryParameter("search", searchTerm)
+            if (libraryIds.isNotEmpty()) url.addQueryParameter("library_id", libraryIds.joinToString(","))
+            return GET(url.build(), headers)
+        }
+
+        val conditions = buildList {
+            add(ConditionDto(deleted = OperatorDto("isFalse")))
+            collection?.id?.let { add(ConditionDto(collectionId = OperatorDto("is", it))) }
+            if (libraryFilter == null && defaultLibraries.isNotEmpty()) {
+                add(ConditionDto(anyOf = defaultLibraries.map { ConditionDto(libraryId = OperatorDto("is", it)) }))
+            }
+            filters.filterIsInstance<ConditionFilter>()
+                .filter { type == TYPE_SERIES || it.appliesToBooks }
+                .groupBy { it.key }
+                .map { (_, group) -> group.flatMap { it.alternatives() } }
+                .filter { it.isNotEmpty() }
+                .forEach { add(ConditionDto(anyOf = it)) }
+        }
+
+        val body = json.encodeToString(SearchDto(ConditionDto(allOf = conditions), searchTerm.ifEmpty { null }))
+        return POST(url.build().toString(), headers, body.toRequestBody("application/json".toMediaType()))
     }
 
     override fun searchMangaParse(response: Response): MangasPage = processSeriesPage(response, baseUrl)
@@ -205,6 +238,10 @@ class Komga(
         response.parseAs<SeriesDto>().toSManga(baseUrl)
     }
 
+    private val separator
+        get() = preferences.getString(PREF_SCANLATOR_SEP, PREF_SCANLATOR_SEP_DEFAULT)!!
+            .let { if (it == ",") "$it " else " $it " }
+
     private val chapterNameTemplate
         get() = preferences.getString(PREF_CHAPTER_NAME_TEMPLATE, PREF_CHAPTER_NAME_TEMPLATE_DEFAULT)!!
 
@@ -215,22 +252,22 @@ class Komga(
         else -> GET("${manga.url}/books?unpaged=true&media_status=READY&deleted=false", headers)
     }
 
-    override fun chapterListParse(response: Response): List<SChapter> {
+    override fun fetchChapterList(manga: SManga): Observable<List<SChapter>> = client.newCall(chapterListRequest(manga))
+        .asObservableSuccess()
+        .map { parseChapters(it, manga.title) }
+
+    private fun parseChapters(response: Response, mangaTitle: String): List<SChapter> {
         if (response.isFromBook()) {
             val book = response.parseAs<BookDto>()
             return listOf(
                 SChapter.create().apply {
                     chapter_number = 1F
                     url = "$baseUrl/api/v1/books/${book.id}"
-                    name = book.getChapterName(chapterNameTemplate, isFromReadList = true)
+                    name = book.getChapterName(chapterNameTemplate, isFromReadList = true, mangaTitle)
                     scanlator = book.metadata.authors
                         .filter { it.role == "translator" }
-                        .joinToString { it.name }
-                    date_upload = when {
-                        book.metadata.releaseDate != null -> parseDate(book.metadata.releaseDate)
-                        book.created != null -> parseDateTime(book.created)
-                        else -> parseDateTime(book.fileLastModified)
-                    }
+                        .joinToString(separator) { it.name }
+                    date_upload = parseDate(book.metadata.releaseDate ?: book.created ?: book.fileLastModified)
                 },
             )
         }
@@ -246,20 +283,14 @@ class Komga(
                 SChapter.create().apply {
                     chapter_number = if (!isFromReadList) book.metadata.numberSort else index + 1F
                     url = "$baseUrl/api/v1/books/${book.id}"
-                    name = book.getChapterName(chapterNameTemplate, isFromReadList)
+                    name = book.getChapterName(chapterNameTemplate, isFromReadList, mangaTitle)
                     scanlator = book.metadata.authors
                         .filter { it.role == "translator" }
-                        .joinToString { it.name }
-                    date_upload = when {
-                        book.metadata.releaseDate != null -> parseDate(book.metadata.releaseDate)
-
-                        book.created != null -> parseDateTime(book.created)
-
-                        // XXX: `Book.fileLastModified` actually uses the server's running timezone,
-                        // not UTC, even if the timestamp ends with a Z! We cannot determine the
-                        // server's timezone, which is why this is a last resort option.
-                        else -> parseDateTime(book.fileLastModified)
-                    }
+                        .joinToString(separator) { it.name }
+                    // XXX: `Book.fileLastModified` actually uses the server's running timezone,
+                    // not UTC, even if the timestamp ends with a Z! We cannot determine the
+                    // server's timezone, which is why this is a last resort option.
+                    date_upload = parseDate(book.metadata.releaseDate ?: book.created ?: book.fileLastModified)
                 }
             }
             .sortedByDescending { it.chapter_number }
@@ -288,44 +319,29 @@ class Komga(
 
     override fun getFilterList(): FilterList {
         fetchFilterOptions()
+        // Let the first request carry the server's options instead of asking for a reset.
+        filterJob?.let { runBlocking { withTimeoutOrNull(FILTER_WAIT_MILLIS) { it.join() } } }
 
         val filters = mutableListOf<Filter<*>>(
             UnreadFilter(),
             InProgressFilter(),
             ReadFilter(),
             TypeSelect(),
-            CollectionSelect(
-                buildList {
-                    add(CollectionFilterEntry("None"))
-                    collections.forEach {
-                        add(CollectionFilterEntry(it.name, it.id))
-                    }
-                },
-            ),
-            LibraryFilter(libraries, defaultLibraries),
-            UriMultiSelectFilter(
-                "Status",
-                "status",
-                listOf("Ongoing", "Ended", "Abandoned", "Hiatus").map {
-                    UriMultiSelectOption(it, it.uppercase(Locale.ROOT))
-                },
-            ),
-            UriMultiSelectFilter(
-                "Genres",
-                "genre",
-                genres.map { UriMultiSelectOption(it) },
-            ),
-            UriMultiSelectFilter(
-                "Tags",
-                "tag",
-                tags.map { UriMultiSelectOption(it) },
-            ),
-            UriMultiSelectFilter(
-                "Publishers",
-                "publisher",
-                publishers.map { UriMultiSelectOption(it) },
-            ),
         ).apply {
+            if (collections.isNotEmpty()) {
+                add(CollectionSelect(listOf(CollectionFilterEntry("None")) + collections.map { CollectionFilterEntry(it.name, it.id, it.ordered) }))
+            }
+            if (libraries.isNotEmpty()) add(LibraryFilter(libraries, defaultLibraries))
+
+            fun addOptions(name: String, options: List<MultiSelectOption>, appliesToBooks: Boolean = true, toCondition: (String) -> ConditionDto) {
+                if (options.isNotEmpty()) add(MultiSelectFilter(name, options, appliesToBooks, toCondition))
+            }
+            val status = listOf("Ongoing", "Ended", "Abandoned", "Hiatus").map { MultiSelectOption(it, it.uppercase(Locale.ROOT)) }
+            addOptions("Status", status, appliesToBooks = false) { ConditionDto(seriesStatus = OperatorDto("is", it)) }
+            addOptions("Genres", genres.map(::MultiSelectOption), appliesToBooks = false) { ConditionDto(genre = OperatorDto("is", it)) }
+            addOptions("Tags", tags.map(::MultiSelectOption)) { ConditionDto(tag = OperatorDto("is", it)) }
+            addOptions("Publishers", publishers.map(::MultiSelectOption), appliesToBooks = false) { ConditionDto(publisher = OperatorDto("is", it)) }
+
             if (fetchFilterStatus != FetchFilterStatus.FETCHED) {
                 val message = if (fetchFilterStatus == FetchFilterStatus.NOT_FETCHED && fetchFiltersAttempts >= 3) {
                     "Failed to fetch filtering options from the server"
@@ -358,9 +374,8 @@ class Komga(
             title = "Address",
             default = "",
             summary = baseUrl.ifBlank { "The server address" },
-            dialogMessage = "The address must not end with a forward slash.",
-            validate = { it.toHttpUrlOrNull() != null && !it.endsWith("/") },
-            validationMessage = "The URL is invalid, malformed, or ends with a slash",
+            validate = { it.toHttpUrlOrNull() != null },
+            validationMessage = "The URL is invalid or malformed",
             key = PREF_ADDRESS,
             restartRequired = true,
         )
@@ -445,6 +460,15 @@ class Komga(
             },
             validationMessage = "Invalid chapter title format",
         )
+
+        screen.addEditTextPreference(
+            key = PREF_SCANLATOR_SEP,
+            title = "Scanlator name separator",
+            summary = "Character to use as delimiter for multiple authors",
+            default = PREF_SCANLATOR_SEP_DEFAULT,
+            validate = { it.length == 1 },
+            validationMessage = "Only one character",
+        )
     }
 
     private var libraries = emptyList<LibraryDto>()
@@ -456,6 +480,9 @@ class Komga(
 
     private var fetchFilterStatus = FetchFilterStatus.NOT_FETCHED
     private var fetchFiltersAttempts = 0
+
+    @Volatile
+    private var filterJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO)
 
     private fun fetchFilterOptions() {
@@ -466,7 +493,7 @@ class Komga(
         fetchFilterStatus = FetchFilterStatus.FETCHING
         fetchFiltersAttempts++
 
-        scope.launch {
+        filterJob = scope.launch {
             try {
                 libraries = client.newCall(GET("$baseUrl/api/v1/libraries", headers)).await().parseAs()
                 collections = client
@@ -498,6 +525,8 @@ class Komga(
 
     fun Response.isFromBook() = request.url.toString().isFromBook()
 
+    private inline fun <reified T> List<*>.firstOfType(): T? = firstOrNull { it is T } as T?
+
     private inline fun <reified T> Response.parseAs(): T = json.decodeFromString(body.string())
 
     private val logTag = "komga"
@@ -507,6 +536,10 @@ class Komga(
         internal const val TYPE_SERIES = "Series"
         internal const val TYPE_READLISTS = "Read lists"
         internal const val TYPE_BOOKS = "Books"
+
+        // Lucene syntax, escaped so search terms match literally
+        private val LUCENE_RESERVED = Regex("""[-+&|!(){}\[\]^"~*?:\\/]""")
+        private val LUCENE_OPERATOR = Regex("""(?<![^\s\u3000])(AND|OR|NOT)(?![^\s\u3000])""")
     }
 }
 
@@ -520,6 +553,8 @@ private enum class FetchFilterStatus {
 internal val BUILT_IN_KOMGA_INSTANCE_IDS =
     listOf(4508733312114627536L, 8074481155021144106L, 5132811728275817394L)
 
+private const val FILTER_WAIT_MILLIS = 3_000L
+
 private const val PREF_DISPLAY_NAME = "Source display name"
 private const val PREF_ADDRESS = "Address"
 private const val PREF_USERNAME = "Username"
@@ -528,5 +563,7 @@ private const val PREF_API_KEY = "API key"
 private const val PREF_DEFAULT_LIBRARIES = "Default libraries"
 private const val PREF_CHAPTER_NAME_TEMPLATE = "Chapter name template"
 private const val PREF_CHAPTER_NAME_TEMPLATE_DEFAULT = "{number} - {title} ({size})"
+private const val PREF_SCANLATOR_SEP = "Scanlator seperator"
+private const val PREF_SCANLATOR_SEP_DEFAULT = ","
 
 private val SUPPORTED_IMAGE_TYPES = listOf("image/jpeg", "image/png", "image/gif", "image/webp", "image/jxl", "image/heif", "image/avif")
